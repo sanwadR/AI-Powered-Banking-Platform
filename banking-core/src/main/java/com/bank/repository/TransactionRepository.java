@@ -7,31 +7,19 @@ import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
 
+import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
-/**
- * TransactionRepository — database operations for transactions.
- */
 @Repository
 public interface TransactionRepository extends JpaRepository<Transaction, Long> {
 
-    /**
-     * Find a transaction by its UUID reference ID.
-     * This is what the client uses to look up a specific payment.
-     */
     Optional<Transaction> findByReferenceId(UUID referenceId);
 
-    /**
-     * Get all transactions for an account (either as sender or receiver),
-     * ordered by newest first.
-     *
-     * Page<Transaction> enables pagination: "give me page 1, 20 items per page".
-     * This prevents loading thousands of transactions at once.
-     */
     @Query("""
         SELECT t FROM Transaction t
         WHERE t.sourceAccount = :account OR t.targetAccount = :account
@@ -39,14 +27,39 @@ public interface TransactionRepository extends JpaRepository<Transaction, Long> 
         """)
     Page<Transaction> findByAccount(Account account, Pageable pageable);
 
-    /**
-     * Get all transactions sent FROM a specific account.
-     */
     List<Transaction> findBySourceAccountOrderByCreatedAtDesc(Account sourceAccount);
 
-    /**
-     * Find all transactions with a specific status.
-     * Used by the scheduled job in Phase 2 to find stuck transactions.
-     */
     List<Transaction> findByStatus(TransactionStatus status);
+
+    /**
+     * Phase 2 — Find transactions stuck in PROCESSING or INITIATED
+     * beyond a given time threshold.
+     *
+     * Called every 60 seconds by StuckTransactionRecoveryService.
+     * Any normal transfer completes in milliseconds; 5+ minutes = something went wrong.
+     */
+    @Query("""
+        SELECT t FROM Transaction t
+        WHERE t.status IN ('PROCESSING', 'INITIATED')
+          AND t.createdAt < :threshold
+        ORDER BY t.createdAt ASC
+        """)
+    List<Transaction> findStuckTransactions(@Param("threshold") LocalDateTime threshold);
+
+    /**
+     * Phase 3 — Find recent transactions FROM a specific source account
+     * after a given time. Used by RapidSuccessionRule and DormantReactivationRule.
+     *
+     * RapidSuccession: looks for 3+ transfers in last 5 minutes
+     * DormantReactivation: looks for any activity in last 90 days
+     */
+    @Query("""
+        SELECT t FROM Transaction t
+        WHERE t.sourceAccount = :account
+          AND t.createdAt >= :since
+        ORDER BY t.createdAt DESC
+        """)
+    List<Transaction> findRecentTransactionsFromAccount(
+            @Param("account") com.bank.model.Account account,
+            @Param("since") LocalDateTime since);
 }

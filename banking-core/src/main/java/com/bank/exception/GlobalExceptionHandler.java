@@ -102,6 +102,26 @@ public class GlobalExceptionHandler {
             "You don't have permission to perform this action");
     }
 
+    // ─── Phase 3: Transaction blocked by fraud detection ──────────────────
+    @ExceptionHandler(TransactionBlockedException.class)
+    public ResponseEntity<?> handleTransactionBlocked(TransactionBlockedException ex) {
+        log.warn("Transaction blocked by fraud engine | score={} | level={} | rules={}",
+                ex.getRiskScore(), ex.getRiskLevel(), ex.getRulesTriggered());
+
+        // Return a detailed response so the user understands exactly why it was blocked
+        var body = java.util.Map.of(
+                "status", 422,
+                "error", "Transaction Blocked",
+                "message", "Your transaction was blocked by our fraud detection system.",
+                "riskScore", ex.getRiskScore(),
+                "riskLevel", ex.getRiskLevel().name(),
+                "rulesTriggered", ex.getRulesTriggered(),
+                "action", "Contact customer support if this was a legitimate transaction.",
+                "timestamp", LocalDateTime.now().toString()
+        );
+        return ResponseEntity.status(HttpStatus.UNPROCESSABLE_ENTITY).body(body);
+    }
+
     // ─── Catch-all for unexpected errors ──────────────────────────────────
     @ExceptionHandler(Exception.class)
     public ResponseEntity<ErrorResponse> handleGenericException(Exception ex) {

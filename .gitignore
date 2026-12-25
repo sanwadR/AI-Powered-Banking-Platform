@@ -22,6 +22,7 @@ out/
 # Documentation (local learning notes — not part of the codebase)
 # ============================================================
 docs/
+ARCHITECTURE.md
 
 # ============================================================
 # Environment / Secrets

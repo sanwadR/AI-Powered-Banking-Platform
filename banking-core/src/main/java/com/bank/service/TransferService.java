@@ -7,23 +7,38 @@ import com.bank.exception.InsufficientFundsException;
 import com.bank.model.*;
 import com.bank.repository.AccountRepository;
 import com.bank.repository.TransactionRepository;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
+import org.springframework.orm.ObjectOptimisticLockingFailureException;
+import org.springframework.retry.annotation.Backoff;
+import org.springframework.retry.annotation.Retryable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
 
 /**
- * TransferService — the heart of the banking system.
+ * TransferService — Phase 2 version with production reliability.
  *
- * This service handles the most critical operation: moving money.
- * Every money transfer must be:
- *   - ATOMIC: All steps succeed or none do (database transaction)
- *   - VALIDATED: Enough balance, account active, not self-transfer
- *   - RECORDED: Every movement is logged permanently
+ * What's new vs Phase 1:
+ *
+ *  1. IDEMPOTENCY
+ *     Before processing, check if this exact request was seen before.
+ *     If yes → return the stored result. Alice clicks "Pay" 10 times → charged once.
+ *
+ *  2. STATE MACHINE
+ *     Transfer goes through INITIATED → PROCESSING → COMPLETED.
+ *     Every step is recorded in the audit trail.
+ *
+ *  3. AUTO-RETRY (@Retryable)
+ *     If two users transfer FROM the same account at the exact same millisecond,
+ *     one will get an OptimisticLockingFailureException (the @Version field on Account).
+ *     @Retryable catches it and automatically retries after a short delay.
+ *     The user never sees an error — it just works.
  */
 @Slf4j
 @Service
@@ -33,140 +48,151 @@ public class TransferService {
     private final AccountService accountService;
     private final AccountRepository accountRepository;
     private final TransactionRepository transactionRepository;
+    private final TransactionStateMachineService stateMachine;
+    private final IdempotencyService idempotencyService;
+    private final FraudDetectionService fraudDetectionService;  // Phase 3
 
-    // ============================================================
-    // TRANSFER MONEY
-    // ============================================================
+    // ── TRANSFER ──────────────────────────────────────────────────────────────
 
     /**
-     * Transfer money between two accounts.
+     * @Retryable: If an OptimisticLockingFailureException is thrown
+     * (two threads update the same account simultaneously), Spring waits
+     * a random 100–200ms and retries this method up to 3 times total.
      *
-     * @Transactional ensures everything happens in ONE database transaction.
-     * If anything throws an exception, BOTH account updates are rolled back.
-     * This guarantees we never lose money in transit.
+     * The user never sees a failure from concurrent requests.
      */
+    @Retryable(
+        retryFor  = ObjectOptimisticLockingFailureException.class,
+        maxAttempts = 3,
+        backoff   = @Backoff(delay = 100, multiplier = 2, random = true)
+    )
     @Transactional
-    public TransactionResponse transfer(TransferRequest request, User requestingUser) {
-        log.info("Transfer initiated: {} → {} for amount {}",
-                request.getSourceAccountNumber(),
-                request.getTargetAccountNumber(),
-                request.getAmount());
+    public TransactionResponse transfer(
+            TransferRequest request,
+            User requestingUser,
+            String idempotencyKey,
+            String requestPath) {
 
-        // ─── Step 1: Load both accounts ───────────────────────────────────
-        Account sourceAccount = accountService.findAccountByNumber(
-                request.getSourceAccountNumber());
-        Account targetAccount = accountService.findAccountByNumber(
-                request.getTargetAccountNumber());
+        // ─── 1. IDEMPOTENCY CHECK ─────────────────────────────────────────
+        if (idempotencyKey != null && !idempotencyKey.isBlank()) {
+            var stored = idempotencyService.findStoredResponse(idempotencyKey, requestingUser);
+            if (stored.isPresent()) {
+                log.info("Duplicate request detected. Key: {}. Returning stored result.", idempotencyKey);
+                try {
+                    return deserializeResponse(stored.get());
+                } catch (Exception e) {
+                    log.warn("Could not parse stored response, reprocessing. Key: {}", idempotencyKey);
+                }
+            }
+        }
 
-        // ─── Step 2: Validate ─────────────────────────────────────────────
+        // ─── 2. LOAD AND VALIDATE ─────────────────────────────────────────
+        Account sourceAccount = accountService.findAccountByNumber(request.getSourceAccountNumber());
+        Account targetAccount = accountService.findAccountByNumber(request.getTargetAccountNumber());
 
-        // Ownership check: the source account must belong to the logged-in user
         if (!sourceAccount.getOwner().getId().equals(requestingUser.getId())) {
             throw new AccountOperationException(
-                "You don't have permission to transfer from account: " +
-                request.getSourceAccountNumber()
-            );
+                "You don't have permission to transfer from: " + request.getSourceAccountNumber());
         }
-
-        // Cannot transfer to yourself
         if (sourceAccount.getId().equals(targetAccount.getId())) {
-            throw new AccountOperationException("Cannot transfer money to the same account");
+            throw new AccountOperationException("Source and target account must be different");
         }
-
-        // Source account must be ACTIVE
         if (sourceAccount.getStatus() != AccountStatus.ACTIVE) {
-            throw new AccountOperationException(
-                "Source account is not active. Status: " + sourceAccount.getStatus()
-            );
+            throw new AccountOperationException("Source account is not ACTIVE: " + sourceAccount.getStatus());
         }
-
-        // Target account must be ACTIVE
         if (targetAccount.getStatus() != AccountStatus.ACTIVE) {
-            throw new AccountOperationException(
-                "Target account is not active. Status: " + targetAccount.getStatus()
-            );
+            throw new AccountOperationException("Target account is not ACTIVE: " + targetAccount.getStatus());
         }
-
-        // Check sufficient funds
         if (sourceAccount.getBalance().compareTo(request.getAmount()) < 0) {
             throw new InsufficientFundsException(
-                "Insufficient funds. Available: " + sourceAccount.getBalance() +
-                " " + sourceAccount.getCurrency() +
-                ", Requested: " + request.getAmount()
-            );
+                "Insufficient funds. Available: " + sourceAccount.getBalance()
+                + ", Requested: " + request.getAmount());
         }
 
-        // ─── Step 3: Create the transaction record (PENDING) ──────────────
+        // ─── 3. CREATE TRANSACTION IN INITIATED STATE ─────────────────────
         Transaction transaction = Transaction.builder()
                 .sourceAccount(sourceAccount)
                 .targetAccount(targetAccount)
                 .amount(request.getAmount())
                 .currency(sourceAccount.getCurrency())
-                .status(TransactionStatus.PENDING)
+                .status(TransactionStatus.INITIATED)
+                .transactionType(TransactionType.TRANSFER)
                 .description(request.getDescription())
                 .build();
 
         transaction = transactionRepository.save(transaction);
 
-        // ─── Step 4: Deduct from source ───────────────────────────────────
-        // subtract() returns a new BigDecimal, it doesn't modify the original
+        // Record first event: null → INITIATED
+        stateMachine.transition(transaction, TransactionStatus.INITIATED,
+                "Transfer initiated by: " + requestingUser.getEmail());
+
+        // ─── 4. MOVE TO PROCESSING ────────────────────────────────────────
+        transaction = stateMachine.transition(transaction, TransactionStatus.PROCESSING,
+                "Processing: deducting from source account");
+
+        // ─── 4b. FRAUD DETECTION CHECK ────────────────────────────────────
+        // Phase 3: evaluate the transaction against all fraud rules.
+        // If CRITICAL → throws TransactionBlockedException → transfer stops HERE.
+        // If LOW/MEDIUM/HIGH → evaluation saved, transfer continues.
+        fraudDetectionService.evaluate(transaction, requestingUser);
+
+        // ─── 5. MOVE MONEY ────────────────────────────────────────────────
+        // If @Version detects a conflict here, @Retryable retries the whole method
         sourceAccount.setBalance(sourceAccount.getBalance().subtract(request.getAmount()));
         accountRepository.save(sourceAccount);
 
-        // ─── Step 5: Add to target ────────────────────────────────────────
         targetAccount.setBalance(targetAccount.getBalance().add(request.getAmount()));
         accountRepository.save(targetAccount);
 
-        // ─── Step 6: Mark transaction as COMPLETED ────────────────────────
-        transaction.setStatus(TransactionStatus.COMPLETED);
+        // ─── 6. COMPLETE ──────────────────────────────────────────────────
         transaction.setCompletedAt(LocalDateTime.now());
         transaction = transactionRepository.save(transaction);
+        transaction = stateMachine.transition(transaction, TransactionStatus.COMPLETED,
+                "Transfer completed successfully");
 
-        log.info("Transfer completed successfully. Reference: {}", transaction.getReferenceId());
+        log.info("Transfer {} COMPLETED. {} {} from {} to {}",
+                transaction.getReferenceId(), request.getAmount(), transaction.getCurrency(),
+                sourceAccount.getAccountNumber(), targetAccount.getAccountNumber());
 
-        return TransactionResponse.from(transaction);
+        TransactionResponse response = TransactionResponse.from(transaction);
+
+        // ─── 7. STORE FOR IDEMPOTENCY ─────────────────────────────────────
+        idempotencyService.storeResponse(idempotencyKey, requestingUser, requestPath, response);
+
+        return response;
     }
 
-    // ============================================================
-    // GET TRANSACTION HISTORY
-    // ============================================================
+    // ── QUERY METHODS ─────────────────────────────────────────────────────────
 
     @Transactional(readOnly = true)
     public Page<TransactionResponse> getTransactionHistory(
             String accountNumber, User requestingUser, Pageable pageable) {
 
         Account account = accountService.findAccountByNumber(accountNumber);
-
-        // Only the account owner can view its history
         if (!account.getOwner().getId().equals(requestingUser.getId())) {
             throw new AccountOperationException("You don't have access to this account");
         }
-
-        return transactionRepository.findByAccount(account, pageable)
-                .map(TransactionResponse::from);
+        return transactionRepository.findByAccount(account, pageable).map(TransactionResponse::from);
     }
 
-    // ============================================================
-    // GET SINGLE TRANSACTION
-    // ============================================================
-
     @Transactional(readOnly = true)
-    public TransactionResponse getTransaction(Long transactionId, User requestingUser) {
-        Transaction transaction = transactionRepository.findById(transactionId)
-                .orElseThrow(() -> new AccountOperationException(
-                    "Transaction not found: " + transactionId
-                ));
+    public TransactionResponse getTransaction(Long id, User requestingUser) {
+        Transaction txn = transactionRepository.findById(id)
+                .orElseThrow(() -> new AccountOperationException("Transaction not found: " + id));
 
-        // Security: only involved parties can view the transaction
-        boolean isOwner = transaction.getSourceAccount().getOwner().getId()
-                            .equals(requestingUser.getId())
-                       || transaction.getTargetAccount().getOwner().getId()
-                            .equals(requestingUser.getId());
+        boolean isOwner =
+            txn.getSourceAccount().getOwner().getId().equals(requestingUser.getId())
+         || txn.getTargetAccount().getOwner().getId().equals(requestingUser.getId());
 
-        if (!isOwner) {
-            throw new AccountOperationException("You don't have access to this transaction");
-        }
+        if (!isOwner) throw new AccountOperationException("You don't have access to this transaction");
+        return TransactionResponse.from(txn);
+    }
 
-        return TransactionResponse.from(transaction);
+    // ── HELPERS ───────────────────────────────────────────────────────────────
+
+    private TransactionResponse deserializeResponse(String json) throws Exception {
+        ObjectMapper mapper = new ObjectMapper();
+        mapper.registerModule(new JavaTimeModule());
+        return mapper.readValue(json, TransactionResponse.class);
     }
 }

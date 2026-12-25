@@ -2,6 +2,7 @@ package com.bank;
 
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.retry.annotation.EnableRetry;
 import org.springframework.scheduling.annotation.EnableScheduling;
 
 /**
@@ -15,7 +16,8 @@ import org.springframework.scheduling.annotation.EnableScheduling;
  * When you run this class, it starts an embedded Tomcat web server on port 8080.
  */
 @SpringBootApplication
-@EnableScheduling   // Needed for @Scheduled tasks (we'll use this in Phase 2)
+@EnableScheduling   // Needed for @Scheduled tasks (StuckTransactionRecoveryService)
+@EnableRetry        // Phase 2: enables @Retryable — auto-retries on concurrent lock conflicts
 public class BankingApplication {
 
     public static void main(String[] args) {

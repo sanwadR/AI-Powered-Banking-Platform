@@ -128,6 +128,24 @@
             <scope>test</scope>
         </dependency>
 
+        <!-- ===== PHASE 2: RELIABILITY ===== -->
+        <!-- Spring Retry: retries a method automatically when a specific exception occurs.
+             We use it when two requests update the same account at the same time. -->
+        <dependency>
+            <groupId>org.springframework.retry</groupId>
+            <artifactId>spring-retry</artifactId>
+        </dependency>
+        <!-- AOP: required for Spring Retry to intercept method calls -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-aop</artifactId>
+        </dependency>
+        <!-- Jackson date/time support: serialize LocalDateTime as ISO strings in JSON -->
+        <dependency>
+            <groupId>com.fasterxml.jackson.datatype</groupId>
+            <artifactId>jackson-datatype-jsr310</artifactId>
+        </dependency>
+
     </dependencies>
 
     <build>
