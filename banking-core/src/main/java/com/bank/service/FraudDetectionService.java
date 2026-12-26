@@ -3,6 +3,8 @@ package com.bank.service;
 import com.bank.exception.TransactionBlockedException;
 import com.bank.fraud.FraudRule;
 import com.bank.fraud.RuleResult;
+import com.bank.kafka.event.FraudEvent;
+import com.bank.kafka.producer.PaymentEventProducer;
 import com.bank.model.*;
 import com.bank.repository.FraudEvaluationRepository;
 import lombok.RequiredArgsConstructor;
@@ -10,6 +12,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -44,6 +47,7 @@ public class FraudDetectionService {
     private final FraudEvaluationRepository fraudEvaluationRepository;
     private final AlertService alertService;
     private final FraudCaseService fraudCaseService;
+    private final PaymentEventProducer eventProducer;   // Phase 4
 
     // ── Risk Level Thresholds ──────────────────────────────────────────────────
     private static final int MEDIUM_THRESHOLD   = 31;
@@ -98,7 +102,7 @@ public class FraudDetectionService {
                 .transaction(transaction)
                 .riskScore(totalScore)
                 .riskLevel(riskLevel)
-                .rulesTriggered(String.join(",", triggeredRuleNames))
+                .rulesTriggered(triggeredRuleNames)
                 .actionTaken(actionTaken)
                 .build();
 
@@ -118,6 +122,8 @@ public class FraudDetectionService {
                         + transaction.getCurrency() + " was flagged as medium risk. "
                         + "Rules triggered: " + String.join(", ", triggeredRuleNames));
                 log.info("TXN {} → MEDIUM risk. Alert created.", transaction.getReferenceId());
+                eventProducer.publishFraudDetected(buildFraudEvent(
+                        transaction, accountOwner, totalScore, riskLevel, actionTaken, triggeredRuleNames, null));
             }
             case HIGH -> {
                 // Alert the user AND open a fraud case for admin review
@@ -127,7 +133,11 @@ public class FraudDetectionService {
                         + transaction.getCurrency() + " was flagged as high risk "
                         + "and is under review. Rules triggered: "
                         + String.join(", ", triggeredRuleNames));
-                fraudCaseService.openCase(transaction, evaluation);
+                FraudCase fraudCase = fraudCaseService.openCase(transaction, evaluation);
+                FraudEvent fraudEvent = buildFraudEvent(
+                        transaction, accountOwner, totalScore, riskLevel, actionTaken, triggeredRuleNames, fraudCase.getId());
+                eventProducer.publishFraudDetected(fraudEvent);
+                eventProducer.publishFraudCaseCreated(fraudEvent);
                 log.warn("TXN {} → HIGH risk. Alert + fraud case created.", transaction.getReferenceId());
             }
             case CRITICAL -> {
@@ -138,6 +148,8 @@ public class FraudDetectionService {
                         + transaction.getCurrency() + " was BLOCKED due to high fraud risk. "
                         + "Contact support if this was a legitimate transaction. "
                         + "Rules triggered: " + String.join(", ", triggeredRuleNames));
+                eventProducer.publishFraudDetected(buildFraudEvent(
+                        transaction, accountOwner, totalScore, riskLevel, actionTaken, triggeredRuleNames, null));
                 log.warn("TXN {} → CRITICAL risk. Transfer BLOCKED.", transaction.getReferenceId());
                 throw new TransactionBlockedException(totalScore, riskLevel, triggeredRuleNames);
             }
@@ -147,6 +159,28 @@ public class FraudDetectionService {
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────
+
+    private FraudEvent buildFraudEvent(
+            Transaction transaction,
+            User accountOwner,
+            int score,
+            RiskLevel riskLevel,
+            String actionTaken,
+            List<String> triggeredRules,
+            Long caseId) {
+        return FraudEvent.builder()
+                .transactionId(transaction.getId())
+                .referenceId(transaction.getReferenceId().toString())
+                .userId(accountOwner.getId())
+                .userEmail(accountOwner.getEmail())
+                .riskScore(score)
+                .riskLevel(riskLevel.name())
+                .actionTaken(actionTaken)
+                .rulesTriggered(triggeredRules)
+                .caseId(caseId)
+                .timestamp(LocalDateTime.now())
+                .build();
+    }
 
     private RiskLevel classifyRisk(int score) {
         if (score >= CRITICAL_THRESHOLD) return RiskLevel.CRITICAL;

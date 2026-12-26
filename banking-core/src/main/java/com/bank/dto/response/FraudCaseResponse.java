@@ -7,7 +7,6 @@ import lombok.Builder;
 import lombok.Getter;
 
 import java.time.LocalDateTime;
-import java.util.Arrays;
 import java.util.List;
 
 @Getter
@@ -28,9 +27,8 @@ public class FraudCaseResponse {
 
     public static FraudCaseResponse from(FraudCase fraudCase) {
         List<String> rules = fraudCase.getEvaluation().getRulesTriggered() == null
-                || fraudCase.getEvaluation().getRulesTriggered().isBlank()
                 ? List.of()
-                : Arrays.asList(fraudCase.getEvaluation().getRulesTriggered().split(","));
+                : fraudCase.getEvaluation().getRulesTriggered();
 
         return FraudCaseResponse.builder()
                 .id(fraudCase.getId())

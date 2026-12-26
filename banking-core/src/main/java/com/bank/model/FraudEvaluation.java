@@ -2,8 +2,11 @@ package com.bank.model;
 
 import jakarta.persistence.*;
 import lombok.*;
+import org.hibernate.annotations.JdbcTypeCode;
+import org.hibernate.type.SqlTypes;
 
 import java.time.LocalDateTime;
+import java.util.List;
 
 /**
  * FraudEvaluation — stores the result of the fraud engine for one transaction.
@@ -44,16 +47,12 @@ public class FraudEvaluation {
     private RiskLevel riskLevel;
 
     /**
-     * Rule names that fired, stored as a comma-separated string.
-     * We convert to/from List<String> in the service layer.
-     * Example: "HIGH_AMOUNT,UNUSUAL_HOUR"
-     *
-     * Note: The DB column is JSONB (V6 migration), but we map it as TEXT here
-     * for simplicity — Hibernate will write the string directly.
-     * In Phase 5 we can add proper JSONB mapping.
+     * Rule names that fired, stored as a JSONB array in PostgreSQL.
+     * Example: ["DORMANT_REACTIVATION", "ROUND_AMOUNT"]
      */
+    @JdbcTypeCode(SqlTypes.JSON)
     @Column(name = "rules_triggered", nullable = false, columnDefinition = "jsonb")
-    private String rulesTriggered;
+    private List<String> rulesTriggered;
 
     /**
      * What the fraud engine did:
