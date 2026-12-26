@@ -6,7 +6,6 @@ import lombok.Builder;
 import lombok.Getter;
 
 import java.time.LocalDateTime;
-import java.util.Arrays;
 import java.util.List;
 
 @Getter
@@ -23,11 +22,9 @@ public class FraudEvaluationResponse {
     private LocalDateTime evaluatedAt;
 
     public static FraudEvaluationResponse from(FraudEvaluation evaluation) {
-        // Convert stored comma-separated string back to a list
         List<String> rules = evaluation.getRulesTriggered() == null
-                || evaluation.getRulesTriggered().isBlank()
                 ? List.of()
-                : Arrays.asList(evaluation.getRulesTriggered().split(","));
+                : evaluation.getRulesTriggered();
 
         return FraudEvaluationResponse.builder()
                 .id(evaluation.getId())

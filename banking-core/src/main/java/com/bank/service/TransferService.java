@@ -4,6 +4,9 @@ import com.bank.dto.request.TransferRequest;
 import com.bank.dto.response.TransactionResponse;
 import com.bank.exception.AccountOperationException;
 import com.bank.exception.InsufficientFundsException;
+import com.bank.exception.TransactionBlockedException;
+import com.bank.kafka.event.PaymentEvent;
+import com.bank.kafka.producer.PaymentEventProducer;
 import com.bank.model.*;
 import com.bank.repository.AccountRepository;
 import com.bank.repository.TransactionRepository;
@@ -51,6 +54,7 @@ public class TransferService {
     private final TransactionStateMachineService stateMachine;
     private final IdempotencyService idempotencyService;
     private final FraudDetectionService fraudDetectionService;  // Phase 3
+    private final PaymentEventProducer eventProducer;           // Phase 4
 
     // ── TRANSFER ──────────────────────────────────────────────────────────────
 
@@ -109,22 +113,25 @@ public class TransferService {
                 + ", Requested: " + request.getAmount());
         }
 
-        // ─── 3. CREATE TRANSACTION IN INITIATED STATE ─────────────────────
+        // ─── 3. CREATE TRANSACTION IN PENDING STATE ───────────────────────
         Transaction transaction = Transaction.builder()
                 .sourceAccount(sourceAccount)
                 .targetAccount(targetAccount)
                 .amount(request.getAmount())
                 .currency(sourceAccount.getCurrency())
-                .status(TransactionStatus.INITIATED)
+                .status(TransactionStatus.PENDING)
                 .transactionType(TransactionType.TRANSFER)
                 .description(request.getDescription())
                 .build();
 
         transaction = transactionRepository.save(transaction);
 
-        // Record first event: null → INITIATED
-        stateMachine.transition(transaction, TransactionStatus.INITIATED,
+        // Record first event: PENDING → INITIATED
+        transaction = stateMachine.transition(transaction, TransactionStatus.INITIATED,
                 "Transfer initiated by: " + requestingUser.getEmail());
+
+        // Phase 4: publish payment.initiated event to Kafka
+        eventProducer.publishPaymentInitiated(buildPaymentEvent(transaction, requestingUser, "Transfer initiated"));
 
         // ─── 4. MOVE TO PROCESSING ────────────────────────────────────────
         transaction = stateMachine.transition(transaction, TransactionStatus.PROCESSING,
@@ -134,7 +141,13 @@ public class TransferService {
         // Phase 3: evaluate the transaction against all fraud rules.
         // If CRITICAL → throws TransactionBlockedException → transfer stops HERE.
         // If LOW/MEDIUM/HIGH → evaluation saved, transfer continues.
-        fraudDetectionService.evaluate(transaction, requestingUser);
+        try {
+            fraudDetectionService.evaluate(transaction, requestingUser);
+        } catch (TransactionBlockedException e) {
+            eventProducer.publishPaymentFailed(
+                    buildPaymentEvent(transaction, requestingUser, "Blocked by fraud detection: " + e.getMessage()));
+            throw e;
+        }
 
         // ─── 5. MOVE MONEY ────────────────────────────────────────────────
         // If @Version detects a conflict here, @Retryable retries the whole method
@@ -149,6 +162,9 @@ public class TransferService {
         transaction = transactionRepository.save(transaction);
         transaction = stateMachine.transition(transaction, TransactionStatus.COMPLETED,
                 "Transfer completed successfully");
+
+        // Phase 4: publish payment.completed event to Kafka
+        eventProducer.publishPaymentCompleted(buildPaymentEvent(transaction, requestingUser, "Transfer completed successfully"));
 
         log.info("Transfer {} COMPLETED. {} {} from {} to {}",
                 transaction.getReferenceId(), request.getAmount(), transaction.getCurrency(),
@@ -189,6 +205,22 @@ public class TransferService {
     }
 
     // ── HELPERS ───────────────────────────────────────────────────────────────
+
+    private PaymentEvent buildPaymentEvent(Transaction txn, User user, String reason) {
+        return PaymentEvent.builder()
+                .transactionId(txn.getId())
+                .referenceId(txn.getReferenceId().toString())
+                .sourceAccountNumber(txn.getSourceAccount().getAccountNumber())
+                .targetAccountNumber(txn.getTargetAccount().getAccountNumber())
+                .amount(txn.getAmount())
+                .currency(txn.getCurrency())
+                .status(txn.getStatus().name())
+                .userId(user.getId())
+                .userEmail(user.getEmail())
+                .reason(reason)
+                .timestamp(LocalDateTime.now())
+                .build();
+    }
 
     private TransactionResponse deserializeResponse(String json) throws Exception {
         ObjectMapper mapper = new ObjectMapper();
