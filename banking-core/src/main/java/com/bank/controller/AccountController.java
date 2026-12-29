@@ -16,7 +16,9 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.*;
 
+import java.math.BigDecimal;
 import java.util.List;
+import java.util.Map;
 
 /**
  * AccountController — HTTP endpoints for bank account management.
@@ -77,6 +79,23 @@ public class AccountController {
     ) {
         AccountResponse response = accountService.getAccount(accountNumber, currentUser);
         return ResponseEntity.ok(response);
+    }
+
+    /**
+     * GET /api/v1/accounts/{accountNumber}/balance
+     * Phase 5: Returns the account balance using Redis Cache-Aside (30s TTL).
+     */
+    @GetMapping("/{accountNumber}/balance")
+    @Operation(summary = "Get account balance (cached in Redis for 30s)")
+    public ResponseEntity<Map<String, Object>> getAccountBalance(
+            @PathVariable String accountNumber,
+            @AuthenticationPrincipal User currentUser
+    ) {
+        BigDecimal balance = accountService.getAccountBalance(accountNumber, currentUser);
+        return ResponseEntity.ok(Map.of(
+                "accountNumber", accountNumber,
+                "balance", balance
+        ));
     }
 
     /**
