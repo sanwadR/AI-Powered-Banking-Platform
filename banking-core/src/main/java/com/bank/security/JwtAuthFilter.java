@@ -1,5 +1,6 @@
 package com.bank.security;
 
+import com.bank.redis.service.TokenBlacklistService;
 import com.bank.repository.UserRepository;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
@@ -37,6 +38,7 @@ public class JwtAuthFilter extends OncePerRequestFilter {
 
     private final JwtService jwtService;
     private final UserRepository userRepository;
+    private final TokenBlacklistService tokenBlacklistService;  // Phase 5
 
     @Override
     protected void doFilterInternal(
@@ -57,6 +59,13 @@ public class JwtAuthFilter extends OncePerRequestFilter {
 
         // 3. Extract the token (remove "Bearer " prefix)
         final String jwt = authHeader.substring(7);
+
+        // Phase 5: Reject token immediately if it has been blacklisted (logged out)
+        if (tokenBlacklistService.isBlacklisted(jwt)) {
+            log.warn("Rejected request with blacklisted JWT token");
+            filterChain.doFilter(request, response);
+            return;
+        }
 
         try {
             // 4. Extract email from the token

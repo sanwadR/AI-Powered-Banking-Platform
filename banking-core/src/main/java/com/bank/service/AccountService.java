@@ -7,6 +7,7 @@ import com.bank.dto.response.TransactionResponse;
 import com.bank.exception.AccountNotFoundException;
 import com.bank.exception.AccountOperationException;
 import com.bank.model.*;
+import com.bank.redis.service.BalanceCacheService;
 import com.bank.repository.AccountRepository;
 import com.bank.repository.TransactionRepository;
 import lombok.RequiredArgsConstructor;
@@ -35,6 +36,7 @@ public class AccountService {
 
     private final AccountRepository accountRepository;
     private final TransactionRepository transactionRepository;
+    private final BalanceCacheService balanceCacheService;   // Phase 5
 
     // Fixed account number for the bank's reserve account (created in V4 migration)
     private static final String BANK_RESERVE_ACCOUNT = "BANK-RESERVE-001";
@@ -94,6 +96,28 @@ public class AccountService {
         }
 
         return AccountResponse.from(account);
+    }
+
+    // ============================================================
+    // GET ACCOUNT BALANCE (Phase 5: Redis Cache-Aside)
+    // ============================================================
+
+    @Transactional(readOnly = true)
+    public BigDecimal getAccountBalance(String accountNumber, User requestingUser) {
+        Account account = findAccountByNumber(accountNumber);
+
+        // Security check: only the owner can view their account balance
+        if (!account.getOwner().getId().equals(requestingUser.getId())) {
+            throw new AccountOperationException("You don't have access to this account");
+        }
+
+        // Check Redis cache first (Cache-Aside pattern)
+        return balanceCacheService.getBalance(accountNumber)
+                .orElseGet(() -> {
+                    BigDecimal balance = account.getBalance();
+                    balanceCacheService.cacheBalance(accountNumber, balance);
+                    return balance;
+                });
     }
 
     // ============================================================
@@ -202,6 +226,9 @@ public class AccountService {
 
         log.info("Deposit of {} completed for account: {}. New balance: {}",
                 request.getAmount(), accountNumber, targetAccount.getBalance());
+
+        // Phase 5: Invalidate cached balance so the next read gets the fresh amount
+        balanceCacheService.evictBalance(accountNumber);
 
         return TransactionResponse.from(depositTxn);
     }

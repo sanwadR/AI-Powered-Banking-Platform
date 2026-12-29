@@ -153,6 +153,13 @@
             <artifactId>spring-kafka</artifactId>
         </dependency>
 
+        <!-- ===== PHASE 5: CACHING, RATE LIMITING & LOCKING (REDIS) ===== -->
+        <!-- Spring Data Redis: lets our Spring Boot app talk to Redis -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-data-redis</artifactId>
+        </dependency>
+
     </dependencies>
 
     <build>

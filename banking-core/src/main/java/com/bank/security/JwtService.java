@@ -96,6 +96,15 @@ public class JwtService {
     }
 
     /**
+     * Phase 5: Returns how many milliseconds remain until this token expires.
+     * Used as the TTL when storing a logged-out token in the Redis blacklist.
+     */
+    public long getRemainingExpirationMs(String token) {
+        long remaining = extractExpiration(token).getTime() - System.currentTimeMillis();
+        return Math.max(remaining, 0L);
+    }
+
+    /**
      * Generic method to extract any claim from a token.
      * A "claim" is a piece of data stored inside the token.
      */

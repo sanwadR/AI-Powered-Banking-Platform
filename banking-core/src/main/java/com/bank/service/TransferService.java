@@ -8,6 +8,9 @@ import com.bank.exception.TransactionBlockedException;
 import com.bank.kafka.event.PaymentEvent;
 import com.bank.kafka.producer.PaymentEventProducer;
 import com.bank.model.*;
+import com.bank.redis.service.BalanceCacheService;
+import com.bank.redis.service.DistributedLockService;
+import com.bank.redis.service.RateLimiterService;
 import com.bank.repository.AccountRepository;
 import com.bank.repository.TransactionRepository;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -55,6 +58,9 @@ public class TransferService {
     private final IdempotencyService idempotencyService;
     private final FraudDetectionService fraudDetectionService;  // Phase 3
     private final PaymentEventProducer eventProducer;           // Phase 4
+    private final BalanceCacheService balanceCacheService;      // Phase 5
+    private final RateLimiterService rateLimiterService;        // Phase 5
+    private final DistributedLockService distributedLockService;// Phase 5
 
     // ── TRANSFER ──────────────────────────────────────────────────────────────
 
@@ -89,6 +95,19 @@ public class TransferService {
                 }
             }
         }
+
+        // ─── 1b. RATE LIMIT CHECK (Phase 5: Redis) ────────────────────────
+        rateLimiterService.checkTransferRateLimit(requestingUser.getId());
+
+        // ─── 1c. DISTRIBUTED LOCK (Phase 5: Redis) ────────────────────────
+        String lockToken = distributedLockService.acquireAccountLock(request.getSourceAccountNumber());
+        if (lockToken == null) {
+            throw new AccountOperationException(
+                    "Another transfer is currently in progress for account: "
+                    + request.getSourceAccountNumber() + ". Please retry in a moment.");
+        }
+
+        try {
 
         // ─── 2. LOAD AND VALIDATE ─────────────────────────────────────────
         Account sourceAccount = accountService.findAccountByNumber(request.getSourceAccountNumber());
@@ -166,6 +185,10 @@ public class TransferService {
         // Phase 4: publish payment.completed event to Kafka
         eventProducer.publishPaymentCompleted(buildPaymentEvent(transaction, requestingUser, "Transfer completed successfully"));
 
+        // Phase 5: invalidate cached balances for both accounts
+        balanceCacheService.evictBalance(sourceAccount.getAccountNumber());
+        balanceCacheService.evictBalance(targetAccount.getAccountNumber());
+
         log.info("Transfer {} COMPLETED. {} {} from {} to {}",
                 transaction.getReferenceId(), request.getAmount(), transaction.getCurrency(),
                 sourceAccount.getAccountNumber(), targetAccount.getAccountNumber());
@@ -176,6 +199,9 @@ public class TransferService {
         idempotencyService.storeResponse(idempotencyKey, requestingUser, requestPath, response);
 
         return response;
+        } finally {
+            distributedLockService.releaseAccountLock(request.getSourceAccountNumber(), lockToken);
+        }
     }
 
     // ── QUERY METHODS ─────────────────────────────────────────────────────────
