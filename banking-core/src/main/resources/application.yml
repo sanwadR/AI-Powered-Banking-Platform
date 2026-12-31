@@ -69,6 +69,14 @@ app:
     timeout-ms: 2000
     rule-weight: 0.4
     ml-weight: 0.6
+  # ===== PHASE 7: GENAI FRAUD INVESTIGATION ASSISTANT =====
+  ai:
+    provider: gemini
+    api-key: ${GEMINI_API_KEY:}
+    model: gemini-3.5-flash-lite
+    base-url: https://generativelanguage.googleapis.com/v1beta
+    timeout-ms: 15000
+    max-history-messages: 12
 
 # ===== SERVER =====
 server:
