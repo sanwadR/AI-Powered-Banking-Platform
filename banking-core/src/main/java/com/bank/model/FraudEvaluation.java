@@ -42,6 +42,18 @@ public class FraudEvaluation {
     @Column(name = "risk_score", nullable = false)
     private Integer riskScore;
 
+    /** Phase 6: score from the 7 deterministic rules (0–100) */
+    @Column(name = "rule_score")
+    private Integer ruleScore;
+
+    /** Phase 6: score from the Python ML sidecar (0–100, null if unavailable) */
+    @Column(name = "ml_score")
+    private Integer mlScore;
+
+    /** Phase 6: e.g. "rf-v1" or "FALLBACK_RULES_ONLY" */
+    @Column(name = "model_version")
+    private String modelVersion;
+
     @Column(name = "risk_level", nullable = false)
     @Enumerated(EnumType.STRING)
     private RiskLevel riskLevel;

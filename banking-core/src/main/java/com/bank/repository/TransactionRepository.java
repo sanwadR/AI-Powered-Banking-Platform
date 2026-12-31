@@ -10,6 +10,7 @@ import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
 
+import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Optional;
@@ -62,4 +63,39 @@ public interface TransactionRepository extends JpaRepository<Transaction, Long> 
     List<Transaction> findRecentTransactionsFromAccount(
             @Param("account") com.bank.model.Account account,
             @Param("since") LocalDateTime since);
+
+    // ── Phase 6: ML Feature Engineering Queries ───────────────────────────────
+
+    @Query("""
+        SELECT t.amount FROM Transaction t
+        WHERE t.sourceAccount = :account
+          AND t.id <> :excludeId
+          AND t.status = 'COMPLETED'
+        """)
+    List<BigDecimal> findCompletedAmountsFromAccount(
+            @Param("account") Account account,
+            @Param("excludeId") Long excludeId);
+
+    @Query("""
+        SELECT COUNT(t) FROM Transaction t
+        WHERE t.sourceAccount = :account
+          AND t.createdAt >= :since
+          AND t.id <> :excludeId
+        """)
+    long countRecentFromAccountExcluding(
+            @Param("account") Account account,
+            @Param("since") LocalDateTime since,
+            @Param("excludeId") Long excludeId);
+
+    @Query("""
+        SELECT COUNT(t) > 0 FROM Transaction t
+        WHERE t.sourceAccount = :source
+          AND t.targetAccount = :target
+          AND t.id <> :excludeId
+          AND t.status = 'COMPLETED'
+        """)
+    boolean existsCompletedTransferBetween(
+            @Param("source") Account source,
+            @Param("target") Account target,
+            @Param("excludeId") Long excludeId);
 }
