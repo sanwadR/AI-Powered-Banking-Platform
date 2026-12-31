@@ -62,6 +62,13 @@ app:
     balance-cache-ttl-seconds: 30
     transfer-rate-limit-per-minute: 10
     account-lock-ttl-ms: 5000
+  # ===== PHASE 6: ML FRAUD SCORING SIDECAR =====
+  ml:
+    enabled: true
+    url: http://localhost:8000
+    timeout-ms: 2000
+    rule-weight: 0.4
+    ml-weight: 0.6
 
 # ===== SERVER =====
 server:

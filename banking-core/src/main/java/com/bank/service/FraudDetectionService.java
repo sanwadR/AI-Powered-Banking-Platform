@@ -5,16 +5,22 @@ import com.bank.fraud.FraudRule;
 import com.bank.fraud.RuleResult;
 import com.bank.kafka.event.FraudEvent;
 import com.bank.kafka.producer.PaymentEventProducer;
+import com.bank.ml.FeatureEngineeringService;
+import com.bank.ml.MlScoringClient;
+import com.bank.ml.dto.MlScoreRequest;
+import com.bank.ml.dto.MlScoreResponse;
 import com.bank.model.*;
 import com.bank.repository.FraudEvaluationRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 
 /**
  * FraudDetectionService — the orchestrator of the fraud rules engine.
@@ -47,7 +53,15 @@ public class FraudDetectionService {
     private final FraudEvaluationRepository fraudEvaluationRepository;
     private final AlertService alertService;
     private final FraudCaseService fraudCaseService;
-    private final PaymentEventProducer eventProducer;   // Phase 4
+    private final PaymentEventProducer eventProducer;           // Phase 4
+    private final FeatureEngineeringService featureEngineering; // Phase 6
+    private final MlScoringClient mlScoringClient;              // Phase 6
+
+    @Value("${app.ml.rule-weight:0.4}")
+    private double ruleWeight;
+
+    @Value("${app.ml.ml-weight:0.6}")
+    private double mlWeight;
 
     // ── Risk Level Thresholds ──────────────────────────────────────────────────
     private static final int MEDIUM_THRESHOLD   = 31;
@@ -85,14 +99,37 @@ public class FraudDetectionService {
             }
         }
 
-        // Cap score at 100 for readability (multiple rules can exceed 100 combined)
-        totalScore = Math.min(totalScore, 100);
+        // Cap rule score at 100 for readability (multiple rules can exceed 100 combined)
+        int ruleScore = Math.min(totalScore, 100);
+
+        // ── 1b. Phase 6: ML Sidecar Scoring + Hybrid Combination ─────────────
+        MlScoreRequest mlRequest = featureEngineering.extractFeatures(transaction);
+        Optional<MlScoreResponse> mlResponseOpt = mlScoringClient.score(mlRequest);
+
+        int finalScore;
+        Integer mlScore = null;
+        String modelVersion;
+
+        if (mlResponseOpt.isPresent()) {
+            MlScoreResponse mlResponse = mlResponseOpt.get();
+            mlScore = mlResponse.getMlScore();
+            modelVersion = mlResponse.getModelVersion();
+            finalScore = (int) Math.round(ruleWeight * ruleScore + mlWeight * mlScore);
+            finalScore = Math.min(Math.max(finalScore, 0), 100);
+            log.info("TXN {} | Rule score: {} | ML score: {} ({}) | Combined score: {}",
+                    transaction.getReferenceId(), ruleScore, mlScore, modelVersion, finalScore);
+        } else {
+            finalScore = ruleScore;
+            modelVersion = "FALLBACK_RULES_ONLY";
+            log.info("TXN {} | Rule score: {} | ML score: N/A ({}) | Final score: {}",
+                    transaction.getReferenceId(), ruleScore, modelVersion, finalScore);
+        }
 
         // ── 2. Classify risk level ────────────────────────────────────────────
-        RiskLevel riskLevel = classifyRisk(totalScore);
+        RiskLevel riskLevel = classifyRisk(finalScore);
 
         log.info("TXN {} | Score: {} | Risk: {} | Rules: {}",
-                transaction.getReferenceId(), totalScore, riskLevel, triggeredRuleNames);
+                transaction.getReferenceId(), finalScore, riskLevel, triggeredRuleNames);
 
         // ── 3. Determine action ───────────────────────────────────────────────
         String actionTaken = determineAction(riskLevel);
@@ -100,7 +137,10 @@ public class FraudDetectionService {
         // ── 4. Save the evaluation ────────────────────────────────────────────
         FraudEvaluation evaluation = FraudEvaluation.builder()
                 .transaction(transaction)
-                .riskScore(totalScore)
+                .riskScore(finalScore)
+                .ruleScore(ruleScore)
+                .mlScore(mlScore)
+                .modelVersion(modelVersion)
                 .riskLevel(riskLevel)
                 .rulesTriggered(triggeredRuleNames)
                 .actionTaken(actionTaken)
@@ -123,7 +163,7 @@ public class FraudDetectionService {
                         + "Rules triggered: " + String.join(", ", triggeredRuleNames));
                 log.info("TXN {} → MEDIUM risk. Alert created.", transaction.getReferenceId());
                 eventProducer.publishFraudDetected(buildFraudEvent(
-                        transaction, accountOwner, totalScore, riskLevel, actionTaken, triggeredRuleNames, null));
+                        transaction, accountOwner, finalScore, riskLevel, actionTaken, triggeredRuleNames, null));
             }
             case HIGH -> {
                 // Alert the user AND open a fraud case for admin review
@@ -135,7 +175,7 @@ public class FraudDetectionService {
                         + String.join(", ", triggeredRuleNames));
                 FraudCase fraudCase = fraudCaseService.openCase(transaction, evaluation);
                 FraudEvent fraudEvent = buildFraudEvent(
-                        transaction, accountOwner, totalScore, riskLevel, actionTaken, triggeredRuleNames, fraudCase.getId());
+                        transaction, accountOwner, finalScore, riskLevel, actionTaken, triggeredRuleNames, fraudCase.getId());
                 eventProducer.publishFraudDetected(fraudEvent);
                 eventProducer.publishFraudCaseCreated(fraudEvent);
                 log.warn("TXN {} → HIGH risk. Alert + fraud case created.", transaction.getReferenceId());
@@ -149,9 +189,9 @@ public class FraudDetectionService {
                         + "Contact support if this was a legitimate transaction. "
                         + "Rules triggered: " + String.join(", ", triggeredRuleNames));
                 eventProducer.publishFraudDetected(buildFraudEvent(
-                        transaction, accountOwner, totalScore, riskLevel, actionTaken, triggeredRuleNames, null));
+                        transaction, accountOwner, finalScore, riskLevel, actionTaken, triggeredRuleNames, null));
                 log.warn("TXN {} → CRITICAL risk. Transfer BLOCKED.", transaction.getReferenceId());
-                throw new TransactionBlockedException(totalScore, riskLevel, triggeredRuleNames);
+                throw new TransactionBlockedException(finalScore, riskLevel, triggeredRuleNames);
             }
         }
 

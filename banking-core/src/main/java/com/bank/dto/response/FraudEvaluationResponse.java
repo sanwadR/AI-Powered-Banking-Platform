@@ -16,6 +16,9 @@ public class FraudEvaluationResponse {
     private Long transactionId;
     private String transactionReferenceId;
     private Integer riskScore;
+    private Integer ruleScore;
+    private Integer mlScore;
+    private String modelVersion;
     private RiskLevel riskLevel;
     private List<String> rulesTriggered;
     private String actionTaken;
@@ -31,6 +34,9 @@ public class FraudEvaluationResponse {
                 .transactionId(evaluation.getTransaction().getId())
                 .transactionReferenceId(evaluation.getTransaction().getReferenceId().toString())
                 .riskScore(evaluation.getRiskScore())
+                .ruleScore(evaluation.getRuleScore())
+                .mlScore(evaluation.getMlScore())
+                .modelVersion(evaluation.getModelVersion())
                 .riskLevel(evaluation.getRiskLevel())
                 .rulesTriggered(rules)
                 .actionTaken(evaluation.getActionTaken())
